@@ -152,6 +152,17 @@ def mlp(sd, act=nn.GELU):
     return fill(nn.Sequential(*ly), sd, "projector")
 
 
+class LayerNorm2d(nn.Module):
+    """channel normalisation of the SpatialRGPT region extractor"""
+    def __init__(self, c):
+        super().__init__()
+        self.weight, self.bias = nn.Parameter(torch.ones(c)), nn.Parameter(torch.zeros(c))
+
+    def forward(self, x):
+        x = x - x.mean(1, keepdim=True)
+        return self.weight[:, None, None] * x / torch.sqrt(x.pow(2).mean(1, keepdim=True) + 1e-6) + self.bias[:, None, None]
+
+
 class Model:
     def __init__(self, name, dev):
         import transformers as T
@@ -173,6 +184,9 @@ class Model:
             sd.update(torch.load(hf_hub_download("MBZUAI/Video-ChatGPT-7B", "video_chatgpt-7B.bin"), map_location="cpu", weights_only=True))
             self.tok.add_tokens(["<vid_patch>"], special_tokens=True)
             self.tok.add_tokens(["<vid_start>", "<vid_end>"], special_tokens=True)
+            h, n = sd["lm_head.weight"], sd["model.embed_tokens.weight"].shape[0]
+            if h.shape[0] < n:                                                                                # output rows of the added tokens: mean, as in the authors' code
+                sd["lm_head.weight"] = torch.cat([h, h.float().mean(0, keepdim=True).expand(n - h.shape[0], -1).to(h.dtype)])
         if name == "pointllm":
             self.tok.add_tokens(["<point_patch>"], special_tokens=True)
             self.tok.add_tokens(["<point_start>", "<point_end>"], special_tokens=True)
@@ -218,6 +232,11 @@ class Model:
             self.proj = nn.Sequential(nn.LayerNorm(w["1.weight"].shape[0]), nn.Linear(w["2.weight"].shape[1], w["2.weight"].shape[0]), nn.GELU(),
                                       nn.Linear(w["4.weight"].shape[1], w["4.weight"].shape[0]))
             fill(self.proj, {f"{int(k[0]) - 1}{k[1:]}": v for k, v in w.items()}, "projector")
+            w = sub(tensors(d / "region_extractor"), "feature_refinement_module.")                              # refines the features of the whole image, too
+            c = w["0.weight"].shape[0]
+            self.ref = nn.Sequential(nn.ConvTranspose2d(c, c, 2, 2), LayerNorm2d(c), nn.GELU(), nn.ConvTranspose2d(c, c, 2, 2), nn.GELU(), nn.AdaptiveAvgPool2d(27))
+            fill(self.ref, w, "feature refinement")
+            self.ref = self.ref.to(dev, self.dt)
         else:
             self.proj = mlp(sub(sd, "model.mm_projector."))
         self.proj = self.proj.to(dev, self.dt)
@@ -268,7 +287,7 @@ class Model:
         if n == "videochatgpt":                                                                                # 100 temporal + 256 spatial tokens
             return self.proj(torch.cat([h.mean(1).expand(100, -1), h[0]]))
         if n == "spatialrgpt":                                                                                 # 27 x 27 -> 28 x 28 -> 14 x 14 with 4 x channels
-            k = h.reshape(1, 27, 27, -1)
+            k = self.ref(h.transpose(1, 2).reshape(1, -1, 27, 27)).permute(0, 2, 3, 1)
             k = F.pad(k, (0, 0, 0, 1, 0, 1))
             c = k.shape[-1]
             k = k.view(1, 28, 14, c * 2).permute(0, 2, 1, 3).reshape(1, 14, 14, c * 4)
@@ -442,12 +461,13 @@ def main():
     ap.add_argument("--model", required=True, choices=list(MODELS))
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--max-min", type=float, default=100)
+    ap.add_argument("--second", action="store_true", help="corrected loader: own run name <job>2")
     ap.add_argument("--check", action="store_true", help="is the image used? run chk4_<model>, no verdict on the model")
     a = ap.parse_args()
     if a.check:
         run = make_run(f"chk4_{a.model}", "P4_CHECK", "check", 60)
         return guarded(run, "input check", lambda: check(run, a.model))
-    run, name = make_run(f"vlm4_{a.model}", "P4_VLM", "S-infer", a.max_min), a.model
+    run, name = make_run(f"vlm4_{a.model}{'2' if a.second else ''}", "P4_VLM", "S-infer", a.max_min), a.model
 
     def go():
         try:
@@ -466,7 +486,8 @@ def main():
         ok = st and acc > need
         return finish(run, "pass" if ok else "fail", "repeated replies equal, above the reference" if ok else
                       ("repeated replies differ" if not st else f"not above {need:.2f}"), metric, round(acc, 4), round(ref, 4),
-                      f"{MODELS[name][4]}; weights {MODELS[name][0]}; {info}{gpu_note()}")
+                      f"{MODELS[name][4]}; weights {MODELS[name][0]}; {info}{gpu_note()}" + ("; second run: the first one (0.29) left out the feature refinement "
+                      "of the authors' region extractor, an error of this test, not of the model" if a.second and name == "spatialrgpt" else ""))
     guarded(run, MODELS[name][4], go)
 
 
