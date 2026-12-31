@@ -1,0 +1,17 @@
+{
+ "name": "vlm4_videollama2",
+ "group": "P4_VLM",
+ "stage": "S-infer",
+ "verdict": "pass",
+ "reason": "repeated replies equal, above the reference",
+ "metric": "accuracy (synthetic Sort-of-CLEVR, 200 questions)",
+ "value": 0.365,
+ "chance": 0.35,
+ "first10_loss": null,
+ "last10_loss": null,
+ "gpu_h": 0.098,
+ "gpu": "1",
+ "seed": 777,
+ "date": "2026-12-31 09:43",
+ "notes": "VideoLLaMA 2 7B (Cheng et al. 2024), still image repeated over 8 frames, STC connector; weights DAMO-NLP-SG/VideoLLaMA2-7B; shape 0.490, relation 0.240; parsable replies 200/200; peak VRAM 15.3 GiB; seed 777"
+}
