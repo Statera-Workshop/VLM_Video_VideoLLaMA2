@@ -39,6 +39,8 @@ L3 = ("<|start_header_id|>system<|end_header_id|>\n\nYou are a helpful language 
       "provides, and assist the user with a variety of tasks using natural language.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n<image>\n{q}<|eot_id|>"
       "<|start_header_id|>assistant<|end_header_id|>\n\n")
 USER = V1 + "USER: <image>\n{q} ASSISTANT:"
+TP = ("TokenPacker 7B, 144 image tokens (Li et al. 2024): coarse tokens as queries, 2 x 2 regions of four CLIP layers as keys")
+LM = ("LLaVA-Mini 8B (Zhang et al. 2025): one image token, image and question mixed in 4 extra layers before the language model")
 MODELS = {   # hub id, vision tower, image side, prompt, note
     "geochat": ("MBZUAI/geochat-7B", C3, 504, USER, "GeoChat 7B (Kuckreja et al. 2024), remote-sensing LLaVA-1.5 at 504 pixels"),
     "llava3d": ("ChaimZhu/LLaVA-3D-7B", C3, 336, USER, "LLaVA-3D 7B (Zhu et al. 2024), 2D mode: one image, no depth or camera poses"),
@@ -53,6 +55,8 @@ MODELS = {   # hub id, vision tower, image side, prompt, note
     "spatialrgpt": ("a8cheng/SpatialRGPT-VILA1.5-8B", "vision_tower", 384, L3, "SpatialRGPT-VILA1.5 8B (Cheng et al. 2024), image questions without region or "
                     "depth input"),
     "pointllm": ("RunsenXu/PointLLM_7B_v1.2", None, 0, V1 + "USER: <point_start><image><point_end>\n{q} ASSISTANT:", "PointLLM 7B v1.2 (Xu et al. 2024)"),
+    "tokenpacker": ("sunshine-lwt/TokenPacker-7b-144token", C3, 336, USER, TP),
+    "llavamini": ("ICTNLP/llava-mini-llama-3.1-8b", C3, 336, None, LM),
     "lisa": ("xinlai/LISA-7B-v1", CL, 224, H1 + "USER: <im_start><image><im_end>\n{q} ASSISTANT:", "LISA 7B v1 (Lai et al. 2024), reasoning segmentation"),
     "glamm": ("MBZUAI/GLaMM-FullScope", C3, 336, H1 + "USER: The <im_start><image><im_end> provides an overview of the picture.\n{q} ASSISTANT:",
               "GLaMM FullScope 7B (Rasheed et al. 2024), pixel grounding"),
@@ -163,6 +167,37 @@ class LayerNorm2d(nn.Module):
         return self.weight[:, None, None] * x / torch.sqrt(x.pow(2).mean(1, keepdim=True) + 1e-6) + self.bias[:, None, None]
 
 
+class Packer(nn.Module):
+    """TokenPacker: every token of the halved feature map attends to its own 2 x 2 region of the features of four layers"""
+    def __init__(self, d=1024, out=4096):
+        super().__init__()
+        two = lambda: nn.Sequential(nn.Linear(4 * d, d), nn.GELU(), nn.Linear(d, d))                            # noqa: E731
+        self.q_proj_1, self.k_proj_1, self.v_proj_1 = nn.Linear(d, d, bias=False), two(), two()
+        self.ln_q_1, self.ln_k_1, self.ln_v_1 = (nn.LayerNorm(d, eps=1e-6) for _ in range(3))
+        self.clip_attn, self.mlp = nn.MultiheadAttention(d, d // 128, batch_first=True), nn.Sequential(nn.Linear(d, out), nn.GELU(), nn.Linear(out, out))
+
+    def forward(self, x, m):
+        """x [1 576 C] second last layer, m [1 576 4C] layers 12, 16, 22, 23"""
+        q = F.interpolate(x.float().transpose(1, 2).reshape(1, -1, 24, 24), size=(12, 12), mode="bilinear").flatten(2)[0].T.to(x.dtype)
+        cut = lambda v: v.view(12, 2, 12, 2, -1).transpose(1, 2).reshape(144, 4, -1)                            # noqa: E731
+        k, v = cut(self.ln_k_1(self.k_proj_1(m))[0]), cut(self.ln_v_1(self.v_proj_1(m))[0])
+        return self.mlp(self.clip_attn(self.ln_q_1(self.q_proj_1(q))[:, None], k, v, need_weights=False)[0][:, 0])
+
+
+class Compressor(nn.Module):
+    """LLaVA-Mini: learned queries with cross-attention to the image tokens"""
+    def __init__(self, n, d=1024):
+        super().__init__()
+        self.query, self.pos_embed = nn.Parameter(torch.zeros(n, d)), nn.Parameter(torch.zeros(n, d))
+        self.attn, self.ln_q, self.ln_kv = nn.MultiheadAttention(d, 8, batch_first=True), nn.LayerNorm(d), nn.LayerNorm(d)
+
+    def forward(self, x):
+        n, g = int(len(self.query) ** 0.5), int(x.shape[1] ** 0.5)
+        p = F.interpolate(self.pos_embed.float().T.reshape(1, -1, n, n), size=(g, g), mode="bicubic", align_corners=False).flatten(2).transpose(1, 2).to(x.dtype)
+        x = self.ln_kv(x)
+        return self.attn((self.ln_q(self.query) + self.pos_embed)[None], x + p, x, need_weights=False)[0]
+
+
 class Model:
     def __init__(self, name, dev):
         import transformers as T
@@ -171,7 +206,7 @@ class Model:
         d = snap(mid)
         ld = d / "llm" if name == "spatialrgpt" else d
         sd = tensors(ld)
-        self.tok = T.AutoTokenizer.from_pretrained(ld, use_fast=name in ("longva", "spatialrgpt"))
+        self.tok = T.AutoTokenizer.from_pretrained(ld, use_fast=name in ("longva", "spatialrgpt", "llavamini"))
         if name == "shikra":                                                                                   # target = difference + LLaMA 7B
             base = tensors(snap("huggyllama/llama-7b"))
             for k, v in sd.items():
@@ -194,7 +229,7 @@ class Model:
         n = self.lm.config.vocab_size
         if len(self.tok) > n:
             raise RuntimeError(f"tokenizer has {len(self.tok)} entries, the embedding {n}")
-        for t in re.findall(r"<(?:im|vid|point)_\w+>", self.fmt):
+        for t in re.findall(r"<(?:im|vid|point)_\w+>", self.fmt or ""):
             if self.tok.convert_tokens_to_ids(t) in (None, self.tok.unk_token_id):
                 raise RuntimeError(f"the tokenizer does not know {t}")
         if name == "pointllm":
@@ -237,8 +272,12 @@ class Model:
             self.ref = nn.Sequential(nn.ConvTranspose2d(c, c, 2, 2), LayerNorm2d(c), nn.GELU(), nn.ConvTranspose2d(c, c, 2, 2), nn.GELU(), nn.AdaptiveAvgPool2d(27))
             fill(self.ref, w, "feature refinement")
             self.ref = self.ref.to(dev, self.dt)
+        elif name == "tokenpacker":
+            self.proj = fill(Packer(), sub(sd, "model.mm_projector."), "TokenPacker")
         else:
             self.proj = mlp(sub(sd, "model.mm_projector."))
+        if name == "llavamini":
+            self.mini(sd)
         self.proj = self.proj.to(dev, self.dt)
         if name in ("lisa", "glamm"):
             sys.path.insert(0, str(ROOT / "ext/LISA/model"))
@@ -248,6 +287,35 @@ class Model:
             self.seg = self.tok("[SEG]", add_special_tokens=False).input_ids[-1]
         m, s = ((0.5,) * 3, (0.5,) * 3) if name == "spatialrgpt" else ((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))
         self.mean, self.std = (torch.tensor(v).view(1, 3, 1, 1) for v in (m, s))
+
+    def mini(self, sd):
+        """compressor and pre-fusion layers of LLaVA-Mini; prompt from the chat template of the checkpoint"""
+        from transformers.models.llama.modeling_llama import LlamaDecoderLayer
+        w = sub(sd, "model.compressor.")
+        self.comp = fill(Compressor(w["query"].shape[0]), w, "compressor").to(self.dev, self.dt)
+        n = len({k.split(".")[2] for k in sd if k.startswith("model.prefusion_layers.")})
+        self.pre = fill(nn.ModuleList([LlamaDecoderLayer(self.lm.config, i) for i in range(n)]).to(self.dt), sub(sd, "model.prefusion_layers."), "pre-fusion layers").to(self.dev)
+        self.fmt = self.tok.apply_chat_template([
+            {"role": "system", "content": "You are a helpful language and vision assistant. You are able to understand the visual content that the user provides, and assist the "
+             "user with a variety of tasks using natural language."}, {"role": "user", "content": "<image>\n{q}"}], tokenize=False, add_generation_prompt=False)
+
+    def embed_mini(self, im, q):
+        """image tokens + compressed token + question through the pre-fusion layers; the language model gets the compressed token and the mixed question"""
+        e = self.lm.get_input_embeddings()
+        a, b = (self.tok(s).input_ids for s in self.fmt.replace("{q}", q).split("<image>"))
+        b = b[1:] if b[0] == self.tok.bos_token_id else b
+        h = self.vis(self.pixels(im, 336), output_hidden_states=True).hidden_states[-2][:, 1:]
+        g, c = self.proj(h), self.proj(self.comp(h))
+        x = torch.cat([g, c, e(torch.tensor(a + b, device=self.dev))[None].to(self.dt)], 1)
+        n, k = x.shape[1], g.shape[1]
+        pos = torch.arange(n, device=self.dev)[None]
+        mask = torch.full((n, n), torch.finfo(self.dt).min, dtype=self.dt, device=self.dev).triu(1)[None, None]
+        rope = self.lm.model.rotary_emb(x, pos)
+        for y in self.pre:
+            x = y(x, attention_mask=mask, position_ids=pos, position_embeddings=rope)[0]
+        c, t = x[:, k:k + c.shape[1]], x[:, k + c.shape[1]:]
+        head = self.tok("<|start_header_id|>assistant<|end_header_id|>\n\n", add_special_tokens=False).input_ids     # the authors let the model write this header
+        return torch.cat([t[:, :len(a)], c, t[:, len(a):], e(torch.tensor(head, device=self.dev))[None].to(self.dt)], 1)
 
     def points(self, sd):
         """PointBERT encoder of the authors' repository, imported without the rest of their package"""
@@ -277,7 +345,10 @@ class Model:
             x = torch.cat([x[:, :, i:i + 336, j:j + 336] for i in (0, 336) for j in (0, 336)])
         else:
             x = self.pixels(im, self.side)
-        h = self.vis(x, output_hidden_states=True).hidden_states[-2]
+        h = self.vis(x, output_hidden_states=True).hidden_states
+        if n == "tokenpacker":
+            return self.proj(h[-2][:, 1:], torch.cat([h[i][:, 1:] for i in (12, 16, 22, 23)], -1))
+        h = h[-2]
         h = h if n == "spatialrgpt" else h[:, 1:]
         if n == "longva":
             h = self.proj(h)
@@ -296,6 +367,8 @@ class Model:
 
     # ------------------------------------------------------------------------------------ generation
     def embed(self, im, q):
+        if self.name == "llavamini":
+            return self.embed_mini(im, q)
         e, out = self.lm.get_input_embeddings(), []
         for i, s in enumerate(self.fmt.replace("{q}", q).split("<image>")):
             ids = self.tok(s).input_ids if s else []
